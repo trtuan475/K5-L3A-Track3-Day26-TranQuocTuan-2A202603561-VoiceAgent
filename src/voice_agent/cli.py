@@ -1,8 +1,9 @@
-"""CLI: voice-agent {check, ask, eval, run, submission-check}."""
+"""CLI: voice-agent {check, ask, eval, run, latency, submission-check}."""
 
 from __future__ import annotations
 
 import argparse
+import math
 import os
 import re
 import subprocess
@@ -11,6 +12,7 @@ import sys
 from .config import PROJECT_ROOT, ConfigError, load_config
 from .evaluation import accuracy, load_cases, run_eval
 from .knowledge import KnowledgeBase
+from .latency import load_latencies, summarize
 from .tools import search_knowledge
 
 EVAL_PATH = PROJECT_ROOT / "eval" / "questions.json"
@@ -40,6 +42,8 @@ def cmd_check(args: argparse.Namespace) -> int:
         print(f"\n✗ {exc}")
         return 1
     print(f"\n✓ Cấu hình hợp lệ. Knowledge base: {len(kb)} mục.")
+    for note in cfg.warnings():
+        print(f"⚠ {note}")
     if args.online:
         failed = 0
         for provider in sorted(cfg.required_providers()):
@@ -60,10 +64,10 @@ def ping_provider(cfg, provider: str) -> tuple[bool, str]:
     requests = {
         "openai": (
             (
-                cfg.llm_base_url.rstrip("/")
-                if cfg.llm_base_url and provider == cfg.llm_provider
-                else "https://api.openai.com/v1"
-            )
+                (cfg.base_url_for("llm") if cfg.llm_provider == "openai" else "")
+                or cfg.openai_base_url
+                or "https://api.openai.com/v1"
+            ).rstrip("/")
             + "/models",
             {"Authorization": f"Bearer {key}"},
         ),
@@ -127,6 +131,34 @@ def cmd_run(args: argparse.Namespace) -> int:
     cmd = [sys.executable, "-m", "voice_agent.bot", "--host", args.host, "--port", str(args.port)]
     print(f"→ Mở trình duyệt: http://localhost:{args.port}/client  (Ctrl+C để dừng)")
     return subprocess.call(cmd, env=os.environ.copy())
+
+
+def cmd_latency(args: argparse.Namespace) -> int:
+    """In latency trung bình / p50 / p90 của từng file transcript và của tất cả."""
+    everything: list[float] = []
+    print(f"{'file':<34} {'n':>3} {'mean':>6} {'p50':>6} {'p90':>6} {'max':>6}")
+    for path in args.paths:
+        values = load_latencies(path)
+        everything.extend(values)
+        _print_latency_row(os.path.basename(str(path)), values)
+    if len(args.paths) > 1:
+        _print_latency_row("TẤT CẢ", everything)
+    if not everything:
+        print("Chưa có bản ghi latency (role=latency). Chạy voice-agent run và hỏi vài câu.")
+        return 1
+    return 0
+
+
+def _print_latency_row(name: str, values: list[float]) -> None:
+    s = summarize(values)
+
+    def fmt(x: float) -> str:
+        return "   -  " if math.isnan(x) else f"{x:6.2f}"
+
+    print(
+        f"{name:<34} {s['count']:>3} {fmt(s['mean'])} {fmt(s['p50'])} {fmt(s['p90'])} "
+        f"{fmt(s['max'])}"
+    )
 
 
 def has_video_link(text: str) -> bool:
@@ -218,6 +250,10 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--host", default="localhost")
     run.add_argument("--port", type=int, default=7860)
     run.set_defaults(func=cmd_run)
+
+    lat = sub.add_parser("latency", help="Thống kê latency từ logs/transcript-*.jsonl")
+    lat.add_argument("paths", nargs="+", help="Một hoặc nhiều file transcript JSONL")
+    lat.set_defaults(func=cmd_latency)
 
     sub.add_parser("submission-check", help="Checklist trước khi nộp bài").set_defaults(
         func=cmd_submission_check
