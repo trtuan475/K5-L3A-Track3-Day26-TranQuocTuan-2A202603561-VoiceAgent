@@ -27,8 +27,10 @@ def build_stt(cfg: AgentConfig):
     if cfg.stt_provider == "openai":
         from pipecat.services.openai.stt import OpenAISTTService
 
+        if not cfg.stt_send_language:
+            return _openai_stt_without_language(cfg, model)
         return OpenAISTTService(
-            api_key=cfg.api_key("openai"),
+            **_drop_empty(api_key=cfg.api_key("openai"), base_url=cfg.base_url_for("stt")),
             settings=OpenAISTTService.Settings(
                 **_drop_empty(model=model, language=_language(cfg.language))
             ),
@@ -45,6 +47,24 @@ def build_stt(cfg: AgentConfig):
     raise ValueError(f"STT provider không hỗ trợ: {cfg.stt_provider}")
 
 
+def _openai_stt_without_language(cfg: AgentConfig, model: str):
+    """OpenAISTTService luôn gửi ``language``; bản này bỏ tham số đó khi gọi API."""
+    from pipecat.services.openai.stt import OpenAISTTService
+
+    class OpenAISTTNoLanguage(OpenAISTTService):
+        async def _transcribe(self, audio: bytes):
+            return await self._client.audio.transcriptions.create(
+                file=("audio.wav", audio, "audio/wav"), model=model
+            )
+
+    return OpenAISTTNoLanguage(
+        **_drop_empty(api_key=cfg.api_key("openai"), base_url=cfg.base_url_for("stt")),
+        settings=OpenAISTTService.Settings(
+            **_drop_empty(model=model, language=_language(cfg.language))
+        ),
+    )
+
+
 def build_llm(cfg: AgentConfig, system_instruction: str):
     common = _drop_empty(
         model=cfg.model_for("llm"),
@@ -56,7 +76,7 @@ def build_llm(cfg: AgentConfig, system_instruction: str):
         from pipecat.services.openai.llm import OpenAILLMService
 
         return OpenAILLMService(
-            **_drop_empty(api_key=cfg.api_key("openai"), base_url=cfg.llm_base_url),
+            **_drop_empty(api_key=cfg.api_key("openai"), base_url=cfg.base_url_for("llm")),
             settings=OpenAILLMService.Settings(**common),
         )
     if cfg.llm_provider == "anthropic":
@@ -85,6 +105,19 @@ def build_tts(cfg: AgentConfig):
                     instructions=cfg.tts_instructions,
                 )
             ),
+        )
+    if cfg.tts_provider == "openai_http":
+        # /v1/audio/speech qua HTTP: đi qua được router tương thích OpenAI (OPENAI_BASE_URL),
+        # giải mã MP3/WAV/PCM mà router trả về (xem http_tts.py).
+        from .http_tts import build_http_tts_service
+
+        return build_http_tts_service(
+            api_key=cfg.api_key("openai"),
+            base_url=cfg.base_url_for("tts"),
+            model=model,
+            voice=cfg.tts_voice,
+            speed=cfg.tts_speed,
+            instructions=cfg.tts_instructions,
         )
     if cfg.tts_provider == "cartesia":
         from pipecat.services.cartesia.tts import CartesiaTTSService

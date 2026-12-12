@@ -14,7 +14,11 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 LLM_PROVIDERS = ("openai", "anthropic")
 STT_PROVIDERS = ("openai", "deepgram")
-TTS_PROVIDERS = ("openai", "cartesia")
+# openai = Realtime API qua WebSocket; openai_http = /v1/audio/speech (đi qua router/proxy được).
+TTS_PROVIDERS = ("openai", "openai_http", "cartesia")
+
+# Provider dùng chung API key (và base URL) của provider khác.
+KEY_PROVIDER = {"openai_http": "openai"}
 
 # Provider -> biến môi trường chứa API key.
 API_KEY_ENV = {
@@ -30,6 +34,7 @@ DEFAULT_MODELS = {
     ("stt", "openai"): "gpt-4o-transcribe",
     ("stt", "deepgram"): "nova-3",
     ("tts", "openai"): "gpt-realtime-2.1-mini",
+    ("tts", "openai_http"): "gpt-4o-mini-tts",
     ("tts", "cartesia"): "",  # để Pipecat chọn mặc định
 }
 
@@ -54,11 +59,15 @@ class AgentConfig:
     llm_provider: str = "openai"
     llm_model: str = ""
     llm_base_url: str = ""
+    # Endpoint tương thích OpenAI dùng chung cho STT/LLM/TTS provider openai (vd: 9router).
+    openai_base_url: str = ""
     llm_temperature: float = 0.3
     llm_max_tokens: int = 300
 
     stt_provider: str = "openai"
     stt_model: str = ""
+    # Gửi tham số language cho STT. Một số endpoint (vd: 9router cx/transcribe) từ chối tham số này.
+    stt_send_language: bool = True
 
     tts_provider: str = "openai"
     tts_model: str = ""
@@ -80,7 +89,40 @@ class AgentConfig:
         return explicit or DEFAULT_MODELS.get((kind, provider), "")
 
     def required_providers(self) -> set[str]:
-        return {self.llm_provider, self.stt_provider, self.tts_provider}
+        """Các provider cần API key (``openai_http`` dùng chung key với ``openai``)."""
+        used = {self.llm_provider, self.stt_provider, self.tts_provider}
+        return {KEY_PROVIDER.get(p, p) for p in used}
+
+    def base_url_for(self, kind: str) -> str:
+        """Base URL cho service ``kind`` (llm/stt/tts); rỗng = endpoint mặc định của provider."""
+        configured = getattr(self, f"{kind}_provider")
+        provider = KEY_PROVIDER.get(configured, configured)
+        if kind == "llm" and self.llm_base_url:
+            return self.llm_base_url
+        if kind == "tts" and configured == "openai":
+            return ""  # Realtime API (WebSocket) luôn gọi thẳng api.openai.com
+        return self.openai_base_url if provider == "openai" else ""
+
+    def warnings(self) -> list[str]:
+        """Cấu hình hợp lệ nhưng nhiều khả năng không chạy — in ra khi ``voice-agent check``."""
+        notes = []
+        if self.tts_provider == "openai" and self.openai_base_url:
+            notes.append(
+                "OPENAI_BASE_URL được đặt nhưng TTS_PROVIDER=openai dùng Realtime API "
+                "qua WebSocket, luôn gọi thẳng api.openai.com (router/proxy thường không hỗ trợ). "
+                "Đặt TTS_PROVIDER=openai_http để TTS đi qua /v1/audio/speech của router."
+            )
+        if self.stt_model.startswith("cx/") and self.stt_send_language:
+            notes.append(
+                f"STT_MODEL={self.stt_model} (Codex qua 9router) từ chối tham số language. "
+                "Đặt STT_SEND_LANGUAGE=false."
+            )
+        if self.tts_provider == "openai_http" and "realtime" in self.tts_model:
+            notes.append(
+                f"TTS_MODEL={self.tts_model} là model Realtime, không dùng được với "
+                "/v1/audio/speech. Đặt TTS_MODEL=gpt-4o-mini-tts (hoặc để trống)."
+            )
+        return notes
 
     def api_key(self, provider: str) -> str:
         return self.api_keys.get(provider, "")
@@ -114,17 +156,34 @@ class AgentConfig:
         if errors:
             raise ConfigError("Cấu hình không hợp lệ:\n  - " + "\n  - ".join(errors))
 
+    def label(self) -> str:
+        """Một dòng mô tả cấu hình tuning, dùng làm nhãn cho transcript."""
+        return (
+            f"llm={self.model_for('llm')} max_tokens={self.llm_max_tokens} "
+            f"temp={self.llm_temperature} | stt={self.model_for('stt')} | "
+            f"tts={self.model_for('tts')}:{self.tts_voice}@{self.tts_speed} | "
+            f"vad_stop={self.vad_stop_secs} conf={self.vad_confidence} | "
+            f"interruptions={self.allow_interruptions}"
+        )
+
+    def public_summary(self) -> dict[str, str]:
+        """``summary()`` bỏ các dòng API key — an toàn để ghi vào log/transcript."""
+        secrets = set(API_KEY_ENV.values())
+        return {k: v for k, v in self.summary().items() if k not in secrets}
+
     def summary(self) -> dict[str, str]:
         """Bảng tóm tắt để in ra màn hình — key đã được che."""
         return {
             "agent": f"{self.agent_name} ({self.language})",
             "knowledge": str(self.knowledge_path),
             "llm": f"{self.llm_provider}:{self.model_for('llm') or 'default'}"
-            + (f" @ {self.llm_base_url}" if self.llm_base_url else ""),
+            + (f" @ {self.base_url_for('llm')}" if self.base_url_for("llm") else ""),
             "llm params": f"temperature={self.llm_temperature}, max_tokens={self.llm_max_tokens}",
-            "stt": f"{self.stt_provider}:{self.model_for('stt') or 'default'}",
+            "stt": f"{self.stt_provider}:{self.model_for('stt') or 'default'}"
+            + (f" @ {self.base_url_for('stt')}" if self.base_url_for("stt") else ""),
             "tts": f"{self.tts_provider}:{self.model_for('tts') or 'default'} "
-            f"voice={self.tts_voice} speed={self.tts_speed}",
+            f"voice={self.tts_voice} speed={self.tts_speed}"
+            + (f" @ {self.base_url_for('tts')}" if self.base_url_for("tts") else ""),
             "vad": f"stop_secs={self.vad_stop_secs}, confidence={self.vad_confidence}",
             "interruptions": str(self.allow_interruptions),
             **{
@@ -162,10 +221,12 @@ def load_config(env: Mapping[str, str] | None = None) -> AgentConfig:
         llm_provider=get("LLM_PROVIDER", "openai").lower() or "openai",
         llm_model=get("LLM_MODEL"),
         llm_base_url=get("LLM_BASE_URL"),
+        openai_base_url=get("OPENAI_BASE_URL"),
         llm_temperature=_parse(errors, "LLM_TEMPERATURE", get("LLM_TEMPERATURE", "0.3"), float),
         llm_max_tokens=_parse(errors, "LLM_MAX_TOKENS", get("LLM_MAX_TOKENS", "300"), int),
         stt_provider=get("STT_PROVIDER", "openai").lower() or "openai",
         stt_model=get("STT_MODEL"),
+        stt_send_language=_parse_bool(errors, "STT_SEND_LANGUAGE", get("STT_SEND_LANGUAGE")),
         tts_provider=get("TTS_PROVIDER", "openai").lower() or "openai",
         tts_model=get("TTS_MODEL"),
         tts_voice=get("TTS_VOICE", "marin"),

@@ -91,3 +91,30 @@ def test_system_prompt_enforces_voice_and_grounding(base_env):
     assert "Mai" in prompt
     assert SEARCH_KNOWLEDGE in prompt
     assert "markdown" in prompt
+
+
+async def test_stt_without_language_omits_param(base_env):
+    cfg = load_config({**base_env, "STT_MODEL": "cx/transcribe", "STT_SEND_LANGUAGE": "false"})
+    stt = build_stt(cfg)
+    sent = {}
+
+    async def fake_create(**kwargs):
+        sent.update(kwargs)
+        return None
+
+    stt._client.audio.transcriptions.create = fake_create
+    await stt._transcribe(b"RIFF")
+    assert sent["model"] == "cx/transcribe" and "language" not in sent
+
+
+def test_services_use_openai_base_url(base_env):
+    env = {
+        **base_env,
+        "OPENAI_BASE_URL": "http://localhost:20128/v1",
+        "TTS_PROVIDER": "openai_http",
+    }
+    cfg = load_config(env)
+    cfg.validate()
+    assert "localhost:20128" in str(build_llm(cfg, "x")._client.base_url)
+    assert "localhost:20128" in str(build_stt(cfg)._client.base_url)
+    assert type(build_tts(cfg)).__name__ == "HttpSpeechTTSService"

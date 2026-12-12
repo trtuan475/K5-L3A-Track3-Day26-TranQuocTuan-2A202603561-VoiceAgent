@@ -74,3 +74,50 @@ def test_summary_never_leaks_api_key(base_env):
     rendered = repr(cfg) + str(cfg.summary())
     assert base_env["OPENAI_API_KEY"] not in rendered
     assert mask_secret("sk-replace_me") == "<chưa đặt>"
+
+
+def test_openai_base_url_routes_all_openai_services(base_env):
+    cfg = load_config({**base_env, "OPENAI_BASE_URL": "http://localhost:20128/v1"})
+    assert cfg.base_url_for("llm") == "http://localhost:20128/v1"
+    assert cfg.base_url_for("stt") == "http://localhost:20128/v1"
+    assert cfg.base_url_for("tts") == ""  # Realtime TTS không dùng base URL
+    # Realtime TTS (WebSocket) không đi qua router -> cảnh báo.
+    assert any("openai_http" in w for w in cfg.warnings())
+
+
+def test_llm_base_url_overrides_openai_base_url(base_env):
+    cfg = load_config(
+        {**base_env, "OPENAI_BASE_URL": "http://router/v1", "LLM_BASE_URL": "http://llm/v1"}
+    )
+    assert cfg.base_url_for("llm") == "http://llm/v1"
+    assert cfg.base_url_for("stt") == "http://router/v1"
+
+
+def test_openai_http_tts_shares_openai_key(base_env):
+    cfg = load_config(
+        {**base_env, "TTS_PROVIDER": "openai_http", "OPENAI_BASE_URL": "http://router/v1"}
+    )
+    cfg.validate()
+    assert cfg.required_providers() == {"openai"}
+    assert cfg.base_url_for("tts") == "http://router/v1"
+    assert cfg.model_for("tts") == "gpt-4o-mini-tts"
+    assert cfg.warnings() == []
+
+
+def test_openai_http_warns_on_realtime_model(base_env):
+    cfg = load_config(
+        {**base_env, "TTS_PROVIDER": "openai_http", "TTS_MODEL": "gpt-realtime-2.1-mini"}
+    )
+    assert any("gpt-4o-mini-tts" in w for w in cfg.warnings())
+
+
+def test_codex_stt_warns_when_language_sent(base_env):
+    cfg = load_config({**base_env, "STT_MODEL": "cx/transcribe"})
+    assert any("STT_SEND_LANGUAGE=false" in w for w in cfg.warnings())
+    cfg = load_config({**base_env, "STT_MODEL": "cx/transcribe", "STT_SEND_LANGUAGE": "false"})
+    assert cfg.warnings() == [] and cfg.stt_send_language is False
+
+
+def test_no_base_url_by_default(base_env):
+    cfg = load_config(base_env)
+    assert cfg.base_url_for("stt") == "" and cfg.warnings() == []
